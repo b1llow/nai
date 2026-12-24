@@ -89,7 +89,7 @@ describe("MCP image_id flow", () => {
         name: IMAGE_WIDGET_RENDER_TOOL,
         arguments: {
           image_id: gen.image_id,
-          model: "nai-diffusion-4-5-full",
+          model: "nai-diffusion-5-full",
           seed: 1,
         },
       });
@@ -140,6 +140,106 @@ describe("MCP image_id flow", () => {
     }
   });
 
+  it("uses V5 for img2img and resets to V5 Full after an explicit V4.5 request", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(jsonBody(init));
+      return new Response(pngZip(), { headers: { "content-type": "application/zip" } });
+    });
+    const { client, server } = await connectedClient();
+    try {
+      const model = "nai-diffusion-5-full";
+      const result = await client.callTool({
+        name: "nai_generate_image",
+        arguments: {
+          prompt: "portrait", action: "img2img", image: PNG_1X1,
+          director_references: [{ type: "costume", image: PNG_1X1, strength: 4 }],
+        },
+      });
+      expect(result.structuredContent).toMatchObject({
+        model, image_id: expect.stringMatching(/^img_/), image_url: expect.stringContaining("/i/"),
+      });
+      expect(bodies[0]).toMatchObject({
+        model,
+        action: "img2img",
+        parameters: {
+          image: PNG_1X1,
+          v4_prompt: { caption: { base_caption: "portrait", char_captions: [] } },
+          v4_negative_prompt: { caption: { base_caption: "", char_captions: [] } },
+          director_reference_images: [PNG_1X1],
+          director_reference_descriptions: [{ caption: { base_caption: "costume" } }],
+          director_reference_strength_values: [4],
+          director_reference_secondary_strength_values: [0],
+        },
+      });
+      const legacy = await client.callTool({
+        name: "nai_generate_image",
+        arguments: { model: "nai-diffusion-4-5-full", prompt: "mountains" },
+      });
+      expect(legacy.structuredContent).toMatchObject({ model: "nai-diffusion-4-5-full" });
+      expect(bodies[1]).toMatchObject({
+        model: "nai-diffusion-4-5-full",
+        parameters: { params_version: 3, steps: 28, scale: 5 },
+      });
+      const next = await client.callTool({
+        name: "nai_generate_image", arguments: { prompt: "sunset" },
+      });
+      expect(next.structuredContent).toMatchObject({ model });
+      expect(bodies[2]).toMatchObject({
+        model,
+        parameters: { params_version: 4, steps: 23, scale: 7 },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("suggests tags for V5 Full unless an older model is requested", async () => {
+    const models: Array<string | null> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      models.push(new URL(String(input)).searchParams.get("model"));
+      return Response.json({ tags: [] });
+    });
+    const { client, server } = await connectedClient();
+    try {
+      for (const args of [{ prompt: "sky" }, { prompt: "sky", model: "nai-diffusion-4-5-full" }]) {
+        const result = await client.callTool({ name: "nai_suggest_tags", arguments: args });
+        expect(result.isError).not.toBe(true);
+      }
+      expect(models).toEqual(["nai-diffusion-5-full", "nai-diffusion-4-5-full"]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("refuses V5 vibes before any billable encode or generation", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const { client, server } = await connectedClient();
+    try {
+      const model = "nai-diffusion-5-curated";
+      const results = [
+        await client.callTool({
+          name: "nai_encode_vibe", arguments: { model, image: PNG_1X1 },
+        }),
+        await client.callTool({
+          name: "nai_generate_image",
+          arguments: { prompt: "lake", reference_images: [{ image: PNG_1X1 }] },
+        }),
+      ];
+      for (const result of results) {
+        expect(result.isError).toBe(true);
+        expect(result.content[0]).toMatchObject({ text: expect.stringContaining("Vibe Transfer") });
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("caches encode-vibe across two generate calls with the same PNG ref", async () => {
     let encodeCalls = 0;
     vi.stubGlobal(
@@ -164,6 +264,7 @@ describe("MCP image_id flow", () => {
     const { client, server } = await connectedClient();
     try {
       const args = {
+        model: "nai-diffusion-4-5-full",
         prompt: "landscape",
         seed: 9,
         reference_images: [{ image: PNG_1X1, strength: 0.7 }],
@@ -213,12 +314,14 @@ describe("MCP image_id flow", () => {
         arguments: { image: PNG_1X1, information_extracted: 0.42 },
       });
       expect(encoded.isError).not.toBe(true);
+      expect(encoded.structuredContent).toMatchObject({ model: "nai-diffusion-4-5-full" });
       const vibeId = (encoded.structuredContent as { vibe_id: string }).vibe_id;
       expect(vibeId).toMatch(/^vibe_[a-f0-9]{32}$/);
 
       const generated = await client.callTool({
         name: "nai_generate_image",
         arguments: {
+          model: "nai-diffusion-4-5-full",
           prompt: "landscape",
           seed: 3,
           reference_images: [{ image: vibeId, strength: 0.7 }],
@@ -233,6 +336,7 @@ describe("MCP image_id flow", () => {
       const conflict = await client.callTool({
         name: "nai_generate_image",
         arguments: {
+          model: "nai-diffusion-4-5-full",
           prompt: "landscape",
           seed: 4,
           reference_images: [

@@ -1,4 +1,8 @@
-export const DEFAULT_IMAGE_MODEL = "nai-diffusion-4-5-full";
+export const V45_FULL_MODEL = "nai-diffusion-4-5-full";
+export const V5_FULL_MODEL = "nai-diffusion-5-full";
+export const V5_MEDIUM_MODEL = "nai-diffusion-5-full-medium";
+export const V5_CURATED_MODEL = "nai-diffusion-5-curated";
+export const DEFAULT_IMAGE_MODEL = V5_FULL_MODEL;
 export const DEFAULT_TEXT_MODEL = "xialong-v1";
 export const DEFAULT_STORY_MODEL = "llama-3-erato-v1";
 
@@ -7,13 +11,36 @@ export type ImageModelInfo = {
   label: string;
   inpainting: string;
   v4: boolean;
+  v5?: true;
 };
 
 export const IMAGE_MODELS: ImageModelInfo[] = [
   {
-    id: "nai-diffusion-4-5-full",
+    id: V5_FULL_MODEL,
+    label: "V5 Full (High effort)",
+    inpainting: `${V5_FULL_MODEL}-inpainting`,
+    v4: false,
+    v5: true,
+  },
+  {
+    id: V5_MEDIUM_MODEL,
+    label: "V5 Full (Medium effort)",
+    inpainting: `${V5_MEDIUM_MODEL}-inpainting`,
+    v4: false,
+    v5: true,
+  },
+  {
+    id: V5_CURATED_MODEL,
+    label: "V5 Curated",
+    // NovelAI's own client routes Curated infill to the V4.5 model.
+    inpainting: "nai-diffusion-4-5-curated-inpainting",
+    v4: false,
+    v5: true,
+  },
+  {
+    id: V45_FULL_MODEL,
     label: "V4.5 Full",
-    inpainting: "nai-diffusion-4-5-full-inpainting",
+    inpainting: `${V45_FULL_MODEL}-inpainting`,
     v4: true,
   },
   {
@@ -160,7 +187,14 @@ export const DIRECTOR_REFERENCE_TYPES = [
   "character",
   "style",
   "character&style",
+  "costume",
+  "character_mainoutfit",
+  "character&style_anyoutfit",
 ] as const;
+
+export function isV5Model(model: string): boolean {
+  return model.startsWith("nai-diffusion-5-");
+}
 
 export function isV4Model(model: string): boolean {
   return /nai-diffusion-4/.test(model);

@@ -3,17 +3,22 @@ import {
   MAX_CHARACTER_PROMPTS,
   MAX_IMAGE_SAMPLES,
   MAX_REFERENCE_IMAGES,
+  MAX_V5_CHARACTER_PROMPTS,
 } from "../limits";
 import {
   DEFAULT_IMAGE_MODEL,
   DEFAULT_RESOLUTION,
+  type DIRECTOR_REFERENCE_TYPES,
   RESOLUTION_PRESETS,
   SAMPLERS,
+  V45_FULL_MODEL,
+  V5_MEDIUM_MODEL,
   align64,
   clampDim,
   inpaintingModel,
   isResolutionPresetId,
   isV4Model,
+  isV5Model,
 } from "./catalog";
 import { decodeUserImage, clampPrompt } from "./image-input";
 
@@ -36,7 +41,7 @@ export type ReferenceImageInput = {
 
 export type DirectorReferenceInput = {
   image: string;
-  type: "character" | "style" | "character&style";
+  type: (typeof DIRECTOR_REFERENCE_TYPES)[number];
   strength?: number;
   fidelity?: number;
 };
@@ -87,7 +92,7 @@ export type PreparedGenerateImage = {
   action: ImageAction;
   width: number;
   height: number;
-  /** Raw PNG base64 vibes that still need /ai/encode-vibe on V4+. */
+  /** Raw PNG base64 vibes that still need /ai/encode-vibe on V4 or V4.5. */
   vibesToEncode: Array<{
     index: number;
     image: string;
@@ -136,6 +141,62 @@ function resolveSize(input: GenerateImageInput): { width: number; height: number
   return preset;
 }
 
+export function requireVibeModel(model: string): void {
+  if (isV5Model(model)) {
+    throw openaiError(
+      400,
+      `V5 does not support Vibe Transfer. Set model=${V45_FULL_MODEL} for vibes or use director_references on V5.`,
+      { param: "model" },
+    );
+  }
+}
+
+export function effectiveGenerateModel(input: GenerateImageInput): string {
+  const model = (input.model ?? DEFAULT_IMAGE_MODEL).trim();
+  if (!model || model.length > 256) {
+    throw openaiError(400, "model is invalid", { param: "model" });
+  }
+  if (input.reference_images?.length) requireVibeModel(model);
+  if (input.action !== "infill") return model;
+  if (isV5Model(model) && input.director_references?.length) {
+    throw openaiError(400, "V5 inpainting does not support precise references.", {
+      param: "director_references",
+    });
+  }
+  return inpaintingModel(model);
+}
+
+// NovelAI's tag hint IDs differ from the MCP ucPreset order (Heavy, Light, None, Human).
+const V5_UC_HINTS = [2, 3, 0, 4];
+const V5_MEDIUM_UC =
+  "lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page";
+
+function validateV5Options(input: GenerateImageInput, medium: boolean): void {
+  if (
+    input.sm || input.sm_dyn || input.dynamic_thresholding ||
+    input.variety_boost || input.skip_cfg_above_sigma != null
+  ) {
+    throw openaiError(400, "V5 does not support SMEA, dynamic thresholding or Variety+.");
+  }
+  if (
+    input.sampler === "ddim_v3" ||
+    (input.noise_schedule && input.noise_schedule !== "karras")
+  ) {
+    throw openaiError(400, "V5 requires the karras noise schedule and does not support ddim_v3.");
+  }
+  if (!medium) return;
+  if (
+    (input.steps != null && input.steps !== 14) ||
+    (input.sampler && input.sampler !== "k_euler_ancestral") ||
+    input.cfg_rescale || input.ucPreset || input.negative_prompt?.trim()
+  ) {
+    throw openaiError(
+      400,
+      "V5 Medium requires 14 Euler Ancestral steps, fixed Heavy UC, no custom negatives and no CFG rescale. Use V5 Full for custom settings.",
+    );
+  }
+}
+
 /**
  * Build a NovelAI /ai/generate-image JSON body. Does not call encode-vibe;
  * returns placeholders for V4 vibe images that still need encoding.
@@ -148,7 +209,6 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
     });
   }
   const prompt = clampPrompt(input.prompt.trim(), "prompt");
-  const negative = clampPrompt(input.negative_prompt?.trim() ?? "", "negative_prompt");
   const action: ImageAction = input.action ?? "generate";
   if (action !== "generate" && action !== "img2img" && action !== "infill") {
     throw openaiError(400, "action must be generate, img2img, or infill", {
@@ -157,14 +217,13 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
     });
   }
 
-  let model = (input.model ?? DEFAULT_IMAGE_MODEL).trim();
-  if (!model || model.length > 256) {
-    throw openaiError(400, "model is invalid", {
-      type: "invalid_request_error",
-      param: "model",
-    });
-  }
-  if (action === "infill") model = inpaintingModel(model);
+  const model = effectiveGenerateModel(input);
+  const v5 = isV5Model(model);
+  const medium = model === V5_MEDIUM_MODEL || model === `${V5_MEDIUM_MODEL}-inpainting`;
+  if (v5) validateV5Options(input, medium);
+  const negative = medium
+    ? V5_MEDIUM_UC
+    : clampPrompt(input.negative_prompt?.trim() ?? "", "negative_prompt");
 
   const sampler = input.sampler ?? "k_euler_ancestral";
   if (!(SAMPLERS as readonly string[]).includes(sampler) && sampler.length > 64) {
@@ -174,8 +233,9 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
     });
   }
 
-  const steps = Math.trunc(clamp(finiteNumber(input.steps) ?? 28, 1, 50));
-  const scale = clamp(finiteNumber(input.scale) ?? 5, 0, 20);
+  const defaultSteps = medium ? 14 : v5 ? 23 : 28;
+  const steps = Math.trunc(clamp(finiteNumber(input.steps) ?? defaultSteps, 1, 50));
+  const scale = clamp(finiteNumber(input.scale) ?? (v5 ? 7 : 5), 0, v5 ? 10 : 20);
   const seed = Math.trunc(
     clamp(finiteNumber(input.seed) ?? randomSeed(), 0, 4_294_967_295),
   );
@@ -211,13 +271,18 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
 
   const characters = requireAtMost(
     input.character_prompts,
-    MAX_CHARACTER_PROMPTS,
+    v5 ? MAX_V5_CHARACTER_PROMPTS : MAX_CHARACTER_PROMPTS,
     "character_prompts",
   );
   const charPayload = characters.map((c) => {
     if (typeof c.prompt !== "string" || !c.prompt.trim()) {
       throw openaiError(400, "character prompt is required", {
         type: "invalid_request_error",
+        param: "character_prompts",
+      });
+    }
+    if (medium && c.uc?.trim()) {
+      throw openaiError(400, "V5 Medium does not support character negatives.", {
         param: "character_prompts",
       });
     }
@@ -235,7 +300,7 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
   );
 
   const parameters: Record<string, unknown> = {
-    params_version: 3,
+    params_version: v5 ? 4 : 3,
     width,
     height,
     scale,
@@ -271,7 +336,15 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
     parameters.skip_cfg_above_sigma = input.skip_cfg_above_sigma;
   }
 
-  if (isV4Model(model)) {
+  if (v5) {
+    parameters.prompt = prompt;
+    parameters.straight_alpha = true;
+    parameters.tag_hint_qt = qualityToggle ? 1 : 0;
+    parameters.tag_hint_uc_preset = V5_UC_HINTS[ucPreset];
+  }
+
+  // V5 still uses the v4 caption envelope, even for a single base prompt.
+  if (v5 || isV4Model(model)) {
     parameters.characterPrompts = charPayload;
     parameters.v4_prompt = {
       caption: {
@@ -298,7 +371,7 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
 
   if (decodedSource) {
     parameters.image = decodedSource.base64;
-    parameters.strength = clamp(finiteNumber(input.strength) ?? 0.5, 0, 1);
+    parameters.strength = clamp(finiteNumber(input.strength) ?? (v5 ? 0.7 : 0.5), 0, 1);
     parameters.noise = clamp(finiteNumber(input.noise) ?? 0, 0, 1);
     parameters.extra_noise_seed = seed;
   }
@@ -356,6 +429,19 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
   );
   if (directorRefs.length > 0) {
     parameters.director_reference_images = directorRefs.map((d) => {
+      if (
+        !v5 && (d.type === "costume" || d.type === "character_mainoutfit" ||
+          d.type === "character&style_anyoutfit" || (d.strength ?? 0) > 1)
+      ) {
+        throw openaiError(400, "Outfit controls and reference strengths above 1 require V5.", {
+          param: "director_references",
+        });
+      }
+      if (v5 && d.fidelity != null) {
+        throw openaiError(400, "V5 precise references use strength instead of fidelity.", {
+          param: "director_references",
+        });
+      }
       const decoded = decodeUserImage(d.image, "director_references");
       return decoded.base64;
     });
@@ -367,10 +453,11 @@ export function prepareGenerateImage(input: GenerateImageInput): PreparedGenerat
       legacy_uc: false,
     }));
     parameters.director_reference_strength_values = directorRefs.map((d) =>
-      clamp(finiteNumber(d.strength) ?? 0.6, 0, 1),
+      clamp(finiteNumber(d.strength) ?? 0.6, 0, v5 ? 5 : 1),
     );
     parameters.director_reference_secondary_strength_values = directorRefs.map(
       (d) => {
+        if (v5) return 0;
         const fidelity = clamp(finiteNumber(d.fidelity) ?? 0.5, 0, 1);
         return clamp(1 - fidelity, 0, 1);
       },

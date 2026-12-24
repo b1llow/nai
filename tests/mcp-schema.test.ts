@@ -83,6 +83,10 @@ describe("MCP tools/list schemas", () => {
 
       const generate = tools.find((t) => t.name === "nai_generate_image");
       expect(generate).toBeDefined();
+      expect(generate?.inputSchema.required ?? []).not.toContain("model");
+      expect(generate?.inputSchema.properties?.model).toMatchObject({
+        default: "nai-diffusion-5-full",
+      });
       const resolution = generate?.inputSchema.properties?.resolution;
       const values = jsonSchemaEnum(resolution);
       expect(values).toContain("normal_portrait");
@@ -156,6 +160,48 @@ describe("MCP tools/list schemas", () => {
       const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
       expect(script).toBeDefined();
       expect(() => new Function(script!)).not.toThrow();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("advertises V5 Full by default and keeps the explicit V4.5 prompt", async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const server = createNaiMcpServer(testEnv(), "Bearer header-token-xx");
+    const client = new Client({ name: "catalog-test", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const catalog = await client.callTool({
+        name: "nai_list_models", arguments: { kind: "image" },
+      });
+      const resource = await client.readResource({ uri: "nai://catalog/image-models" });
+      const entry = resource.contents[0];
+      const items = entry && "text" in entry ? JSON.parse(entry.text) : [];
+      expect(items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: "nai-diffusion-4-5-full" }),
+        expect.objectContaining({ id: "nai-diffusion-5-full" }),
+        expect.objectContaining({ id: "nai-diffusion-5-full-medium" }),
+        expect.objectContaining({
+          id: "nai-diffusion-5-curated", inpainting: "nai-diffusion-4-5-curated-inpainting",
+        }),
+      ]));
+      expect(catalog.structuredContent).toMatchObject({
+        kind: "image", default_model: "nai-diffusion-5-full", items,
+      });
+      const scene = { scene: "park", char1: "hiker", char2: "cyclist" };
+      for (const [name, args, model] of [
+        ["txt2img_v45", { prompt: "lake" }, "nai-diffusion-4-5-full"],
+        ["txt2img_v5", { prompt: "lake" }, "nai-diffusion-5-full"],
+        ["multi_character", scene, "nai-diffusion-5-full"],
+        ["multi_character", { ...scene, model: "nai-diffusion-4-5-full" }, "nai-diffusion-4-5-full"],
+        ["multi_character", { ...scene, model: "nai-diffusion-5-curated" }, "nai-diffusion-5-curated"],
+      ] as const) {
+        const prompt = await client.getPrompt({ name, arguments: args });
+        expect(prompt.messages[0]?.content).toMatchObject({
+          text: expect.stringContaining(`model=${model}`),
+        });
+      }
     } finally {
       await client.close();
       await server.close();

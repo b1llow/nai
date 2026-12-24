@@ -6,8 +6,9 @@ const PNG_1X1 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 describe("prepareGenerateImage", () => {
-  it("builds a V4.5 txt2img payload with v4_prompt", () => {
+  it("builds a V4.5 txt2img payload when explicitly selected", () => {
     const prepared = prepareGenerateImage({
+      model: "nai-diffusion-4-5-full",
       prompt: "1girl, solo, portrait",
       seed: 42,
       n_samples: 1,
@@ -34,6 +35,116 @@ describe("prepareGenerateImage", () => {
     expect(p.v4_negative_prompt).toMatchObject({
       caption: { base_caption: "", char_captions: [] },
     });
+  });
+
+  it.each(["nai-diffusion-5-full", "nai-diffusion-5-curated"])(
+    "sends both caption envelopes and free-form positions for %s",
+    (model) => {
+      const { body } = prepareGenerateImage({
+        model,
+        prompt: "a mountain path",
+        negative_prompt: "rain",
+        character_prompts: [{ prompt: "hiker", uc: "hat", x: 0.17, y: 0.83 }],
+        seed: 9,
+      });
+      const centers = [{ x: 0.17, y: 0.83 }];
+      expect(body).toMatchObject({
+        model,
+        input: "a mountain path",
+        parameters: {
+          params_version: 4,
+          steps: 23,
+          scale: 7,
+          v4_prompt: {
+            use_coords: true,
+            caption: {
+              base_caption: "a mountain path",
+              char_captions: [{ char_caption: "hiker", centers }],
+            },
+          },
+          v4_negative_prompt: {
+            caption: {
+              base_caption: "rain",
+              char_captions: [{ char_caption: "hat", centers }],
+            },
+          },
+        },
+      });
+    },
+  );
+
+  it("allows 22 characters by default without raising the V4.5 limit", () => {
+    const input = {
+      prompt: "an orchestra",
+      character_prompts: Array.from({ length: 22 }, () => ({ prompt: "musician" })),
+    };
+    const { parameters } = prepareGenerateImage(input).body;
+    expect(parameters.characterPrompts).toHaveLength(22);
+    expect(() => prepareGenerateImage({
+      ...input,
+      character_prompts: [...input.character_prompts, { prompt: "conductor" }],
+    })).toThrow(/too many character_prompts/);
+    expect(() => prepareGenerateImage({
+      model: "nai-diffusion-4-5-full",
+      prompt: input.prompt, character_prompts: input.character_prompts.slice(0, 7),
+    })).toThrow(/too many character_prompts/);
+  });
+
+  it("uses Medium's fixed settings and rejects unsupported overrides", () => {
+    const input = { model: "nai-diffusion-5-full-medium", prompt: "landscape", seed: 3 };
+    const { parameters } = prepareGenerateImage(input).body;
+    expect(parameters).toMatchObject({
+      steps: 14,
+      sampler: "k_euler_ancestral",
+      cfg_rescale: 0,
+      v4_negative_prompt: { caption: { base_caption: expect.stringContaining("lowres") } },
+    });
+    for (const change of [
+      { steps: 23 }, { sampler: "k_euler" }, { cfg_rescale: 0.3 }, { ucPreset: 2 },
+      { negative_prompt: "fog" }, { character_prompts: [{ prompt: "dog", uc: "collar" }] },
+    ]) {
+      expect(() => prepareGenerateImage({ ...input, ...change })).toThrow(/V5 Medium/);
+    }
+  });
+
+  it.each([
+    ["nai-diffusion-5-full", "nai-diffusion-5-full-inpainting", 4],
+    ["nai-diffusion-5-full-medium", "nai-diffusion-5-full-medium-inpainting", 4],
+    ["nai-diffusion-5-curated", "nai-diffusion-4-5-curated-inpainting", 3],
+  ] as const)("routes %s infill to its supported model", (model, target, version) => {
+    const result = prepareGenerateImage({
+      model, prompt: "clouds", action: "infill", image: PNG_1X1, mask: PNG_1X1,
+    });
+    expect(result.model).toBe(target);
+    expect(result.body).toMatchObject({
+      model: target,
+      action: "infill",
+      parameters: {
+        params_version: version, mask: PNG_1X1, image: PNG_1X1,
+        v4_prompt: { caption: { base_caption: "clouds" } },
+      },
+    });
+  });
+
+  it("keeps V5 outfit controls separate from V4.5 fidelity and infill", () => {
+    const model = "nai-diffusion-5-full";
+    const ref = { type: "costume" as const, strength: 4, image: PNG_1X1 };
+    const input = { model, prompt: "portrait", director_references: [ref] };
+    expect(() => prepareGenerateImage({
+      ...input, model: "nai-diffusion-4-5-full",
+    })).toThrow(/require V5/);
+    expect(() => prepareGenerateImage({
+      ...input, director_references: [{ ...ref, fidelity: 0.8 }],
+    })).toThrow(/instead of fidelity/);
+    expect(() => prepareGenerateImage({
+      ...input, action: "infill", image: PNG_1X1, mask: PNG_1X1,
+    })).toThrow(/inpainting does not support/);
+    const legacy = prepareGenerateImage({
+      model: "nai-diffusion-4-5-full",
+      prompt: "portrait",
+      director_references: [{ image: PNG_1X1, type: "style", fidelity: 0.75 }],
+    });
+    expect(legacy.body.parameters.director_reference_secondary_strength_values).toEqual([0.25]);
   });
 
   it("assembles multi-character captions and coordinates", () => {
@@ -97,12 +208,13 @@ describe("prepareGenerateImage", () => {
       width: 832,
       height: 1216,
     });
-    expect(prepared.model).toBe("nai-diffusion-4-5-full-inpainting");
+    expect(prepared.model).toBe("nai-diffusion-5-full-inpainting");
     expect(prepared.body.parameters.mask).toBe(PNG_1X1);
   });
 
   it("queues V4 PNG vibes for encode-vibe", () => {
     const prepared = prepareGenerateImage({
+      model: "nai-diffusion-4-5-full",
       prompt: "landscape",
       seed: 9,
       reference_images: [{ image: PNG_1X1, strength: 0.7 }],

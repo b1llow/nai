@@ -39,6 +39,7 @@ export const MAX_IMAGE_PROMPT_CHARS = 8_000;
 export const MAX_IMAGE_SAMPLES = 4;
 export const MAX_REFERENCE_IMAGES = 4;
 export const MAX_CHARACTER_PROMPTS = 6;
+export const MAX_V5_CHARACTER_PROMPTS = 22;
 export const MAX_VOICE_TEXT_CHARS = 1_000;
 export const MAX_NATIVE_TEXT_CHARS = 100_000;
 export const MCP_CUSTOM_DOMAIN = "nai.hoshinoaya.com";

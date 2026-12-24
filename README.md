@@ -105,7 +105,7 @@ That compatibility path is token passthrough, not the MCP OAuth profile. Prefer 
 
 | Tool | Upstream |
 |------|----------|
-| `nai_generate_image` | `image.novelai.net` `/ai/generate-image` (txt2img / img2img / infill, V4.5 characters, vibe, director reference). Returns `image_url` + `image_id`. |
+| `nai_generate_image` | `image.novelai.net` `/ai/generate-image` (txt2img / img2img / infill, V4.5 and V5). Returns `image_url` + `image_id`. |
 | `nai_upscale` | `api.novelai.net` `/ai/upscale`. Accepts `image_id` or PNG base64. Returns `image_url` + `image_id`. |
 | `nai_director` | `image.novelai.net` `/ai/augment-image`. Accepts `image_id` or PNG base64. Returns `image_url` + `image_id`. |
 | `nai_get_image` | Reload a stored image by `image_id` (re-publishes the public URL if needed) |
@@ -121,11 +121,23 @@ That compatibility path is token passthrough, not the MCP OAuth profile. Prefer 
 
 Resources: `nai://catalog/image-models`, `nai://catalog/resolutions`, `nai://catalog/samplers`, `nai://catalog/uc-presets`, `nai://image/{image_id}` (original PNGs for tool chaining; not listed), and `ui://novelai/image-preview-v5.html` (MCP App / ChatGPT output template for inline image preview).
 
-Prompts: `txt2img_v45`, `multi_character`, `story_continue`.
+Prompts: `txt2img_v45`, `txt2img_v5`, `multi_character` (optional `model`), `story_continue`.
+
+### Image model selection
+
+Omit `model` for **V5 Full (High effort)** (`nai-diffusion-5-full`). This also applies to tag suggestions and the `multi_character` prompt. Use `nai_list_models` with `kind=image` to see `default_model`, model IDs and their inpainting targets. To keep V4.5, call `nai_generate_image` with `{"model":"nai-diffusion-4-5-full","prompt":"a lighthouse at sunset"}` or use `txt2img_v45`.
+
+| V5 model | Defaults and restrictions |
+| --- | --- |
+| `nai-diffusion-5-full` | High effort, 23 steps, guidance 7. Supports V5 Full inpainting. |
+| `nai-diffusion-5-full-medium` | [Medium effort](https://docs.novelai.net/en/image/effort), 14 Euler Ancestral steps, fixed Heavy UC, no custom negatives or CFG rescale. Also available for inpainting. |
+| `nai-diffusion-5-curated` | 23 steps, guidance 7. As in NovelAI's client, `infill` uses **V4.5 Curated** and reports that model in the result. |
+
+V5 accepts up to 22 character prompts with free-form positions. Use the `karras` noise schedule; omit SMEA, `ddim_v3`, dynamic thresholding and Variety+. Vibe Transfer (`reference_images` and `nai_encode_vibe`) requires an older model. For V5 precise references, use `director_references` with strength 0–5 and no `fidelity`. In addition to character/style types, `costume` copies an outfit, `character_mainoutfit` prefers the same outfit, and `character&style_anyoutfit` allows outfit changes. V5 inpainting cannot use precise references. [Opus V5 usage limits](https://docs.novelai.net/en/image/faq#opus-usage-limits) apply.
 
 Image tools return a public `image_url` (`https://nai.hoshinoaya.com/i/img_<id>.webp`) plus an `image_id` / `nai://image/...` handle for later tool calls. Clients can render the URL with a normal `<img src>` or markdown image. Pass that `image_id` to `nai_upscale`, `nai_director`, `nai_encode_vibe`, `nai_get_image`, `nai_render_image_preview`, or img2img — not a filename such as `image_0.png`, and not image bytes. Original PNGs live in R2 (`orig/<id>.png`), scoped to the NovelAI token, and never expire. The public WebP (quality 99) is a separate R2 object served by `GET /i/:file` with `Cache-Control: public, max-age=31536000, immutable`. URLs are capability URLs (128-bit `img_` id, no auth). If R2 or the Images binding is unavailable, tools fall back to PNG ImageContent.
 
-V4 vibe PNGs are encoded through `/ai/encode-vibe` (2 Anlas per unique encode) unless you pass a `vibe_id` or `encoded=true`. Identical PNG+model+`information_extracted` encodes are cached in KV. Default image model is `nai-diffusion-4-5-full`. `n_samples` is capped at 4.
+`nai_encode_vibe` defaults to `nai-diffusion-4-5-full` because V5 does not support vibes. Specify that same model explicitly on `nai_generate_image` when using a `vibe_id`. V4/V4.5 vibe PNGs are encoded through `/ai/encode-vibe` (2 Anlas per unique encode) unless you pass a `vibe_id` or `encoded=true`. Identical PNG+model+`information_extracted` encodes are cached in KV. `n_samples` is capped at 4.
 
 Only `nai_render_image_preview` advertises `_meta.ui.resourceUri` and `openai/outputTemplate` pointing at that widget (OpenAI’s decoupled data/render pattern). Generate / upscale / director / get-image are data tools: they return `image_url` and `image_id` and do not bind the template. After those tools succeed, the model should call `nai_render_image_preview` with the `image_id` — hosts cannot open `ui://` URIs, and `_meta` on a data-tool result is not model-visible. The render tool also copies the template URI onto the tool-result `_meta` plus `mcp_tool_result` / `call_tool_result` so ChatGPT can mount the iframe. The view completes the MCP Apps `ui/initialize` handshake before the host sends `ui/notifications/tool-result`. The widget resource sets `_meta.ui.domain` / `openai/widgetDomain` to `https://nai.hoshinoaya.com` so ChatGPT can submit the connector (unique sandbox origin), and allows that origin in the widget CSP `resourceDomains` so the preview can load the public URL. The widget prefers `structuredContent.images[].url` on the same origins as its CSP `resourceDomains` (the request origin plus `https://nai.hoshinoaya.com`), path `/i/img_<id>.webp|png`, and still renders leftover base64 image blocks in the same gallery. It shows tool errors instead of a false “image was hidden” status.
 

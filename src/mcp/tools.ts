@@ -25,13 +25,20 @@ import {
   RESOLUTION_PRESETS,
   SAMPLERS,
   UC_PRESETS,
-  inpaintingModel,
+  V45_FULL_MODEL,
+  V5_CURATED_MODEL,
+  V5_FULL_MODEL,
+  V5_MEDIUM_MODEL,
   resolutionPresetDescribe,
 } from "../nai/catalog";
 import { encodeVibe, generateImage, suggestTags } from "../nai/image";
 import { generateNativeText } from "../nai/text";
 import { generateVoice } from "../nai/voice";
-import type { GenerateImageInput } from "../nai/image-payload";
+import {
+  effectiveGenerateModel,
+  requireVibeModel,
+  type GenerateImageInput,
+} from "../nai/image-payload";
 import { imageResourceUri } from "../nai/image-input";
 import { MAX_IMAGE_SAMPLES } from "../limits";
 import {
@@ -86,9 +93,11 @@ const referenceImageSchema = z.object({
 
 const directorReferenceSchema = z.object({
   image: z.string().describe(IMAGE_REF_HINT),
-  type: z.enum(DIRECTOR_REFERENCE_TYPES),
-  strength: z.number().min(0).max(1).optional(),
-  fidelity: z.number().min(0).max(1).optional(),
+  type: z.enum(DIRECTOR_REFERENCE_TYPES).describe(
+    "V5 also accepts costume (outfit only), character_mainoutfit (prefer same outfit) and character&style_anyoutfit.",
+  ),
+  strength: z.number().min(0).max(5).optional().describe("0–1 on V4.5, 0–5 on V5."),
+  fidelity: z.number().min(0).max(1).optional().describe("V4.5 only; omit for V5."),
 });
 
 const chatMessageSchema = z.object({
@@ -96,9 +105,12 @@ const chatMessageSchema = z.object({
   content: z.string(),
 });
 
+const IMAGE_MODEL_HINT =
+  `Default: ${DEFAULT_IMAGE_MODEL} (High effort). Alternatives: ${V5_CURATED_MODEL}, ${V5_MEDIUM_MODEL} (14 Euler Ancestral steps, fixed Heavy UC, no custom negatives or CFG rescale), ${V45_FULL_MODEL} for Vibe Transfer. V5 Curated infill uses V4.5 Curated.`;
+
 export const naiGenerateImageInputSchema = z.object({
   prompt: z.string(),
-  model: z.string().optional(),
+  model: z.string().default(DEFAULT_IMAGE_MODEL).describe(IMAGE_MODEL_HINT),
   action: z.enum(["generate", "img2img", "infill"]).optional(),
   resolution: z.enum(RESOLUTION_PRESET_IDS).optional().describe(resolutionPresetDescribe()),
   width: pixelDim.optional(),
@@ -112,7 +124,9 @@ export const naiGenerateImageInputSchema = z.object({
   seed: z.number().int().optional(),
   n_samples: z.number().int().min(1).max(4).optional(),
   noise_schedule: z.enum(NOISE_SCHEDULES).optional(),
-  character_prompts: z.array(characterPromptSchema).optional(),
+  character_prompts: z.array(characterPromptSchema).optional().describe(
+    "Up to 6 characters on V4/V4.5 or 22 on V5. Positions use x,y between 0 and 1.",
+  ),
   image: z.string().optional().describe(`Source for img2img/infill. ${IMAGE_REF_HINT}`),
   mask: z.string().optional().describe(`Inpaint mask (white = edit). ${IMAGE_REF_HINT}`),
   strength: z.number().min(0).max(1).optional(),
@@ -120,8 +134,10 @@ export const naiGenerateImageInputSchema = z.object({
   add_original_image: z.boolean().optional(),
   variety_boost: z.boolean().optional(),
   skip_cfg_above_sigma: z.number().optional(),
-  reference_images: z.array(referenceImageSchema).optional(),
-  director_references: z.array(directorReferenceSchema).optional(),
+  reference_images: z.array(referenceImageSchema).optional().describe("Vibe Transfer; not available on V5."),
+  director_references: z.array(directorReferenceSchema).optional().describe(
+    "Precise references. Not available with V5 infill.",
+  ),
   cfg_rescale: z.number().min(0).max(1).optional(),
   dynamic_thresholding: z.boolean().optional(),
   sm: z.boolean().optional(),
@@ -237,6 +253,7 @@ const subscriptionOutputSchema = z.record(z.string(), z.unknown());
 
 const modelsOutputSchema = z.object({
   kind: z.enum(["text", "image"]),
+  default_model: z.string().optional(),
   items: z.array(z.unknown()),
 });
 
@@ -253,7 +270,7 @@ export function registerNaiTools(
     {
       title: "Generate image",
       description:
-        `NovelAI Diffusion image generation (txt2img, img2img, inpaint). Default model is nai-diffusion-4-5-full. Size: pass resolution as a preset name such as normal_portrait, or numeric width+height; never 1024x1024 or portrait. V4+ character prompts, vibe transfer (PNG refs are auto-encoded via /ai/encode-vibe, costing Anlas), and director references are supported. Returns a public image_url (WebP) — embed that URL in markdown so the user can see the image. Also returns image_id — pass that image_id to nai_upscale, nai_director, nai_encode_vibe, nai_get_image, nai_render_image_preview, or img2img. Do not pass filenames such as image_0.png, and do not echo image bytes. ${RENDER_AFTER}`,
+        `NovelAI Diffusion image generation (txt2img, img2img, inpaint). ${IMAGE_MODEL_HINT} Size: pass resolution as a preset name such as normal_portrait, or numeric width+height; never 1024x1024 or portrait. V5 uses karras without SMEA, dynamic thresholding, Variety+ or Vibe Transfer. V4/V4.5 PNG vibes cost Anlas to encode. Returns a public image_url (WebP) — embed that URL in markdown so the user can see the image. Also returns image_id — pass that image_id to nai_upscale, nai_director, nai_encode_vibe, nai_get_image, nai_render_image_preview, or img2img. Do not pass filenames such as image_0.png, and do not echo image bytes. ${RENDER_AFTER}`,
       inputSchema: naiGenerateImageInputSchema,
       outputSchema: imageMetaOutputSchema,
       _meta: imageToolStatusMeta("Generating image…", "Image ready"),
@@ -350,7 +367,7 @@ export function registerNaiTools(
       description: "Autocomplete Danbooru-style tags from a partial prompt.",
       inputSchema: z.object({
         prompt: z.string(),
-        model: z.string().optional(),
+        model: z.string().default(DEFAULT_IMAGE_MODEL),
       }),
       outputSchema: tagsOutputSchema,
     },
@@ -365,19 +382,20 @@ export function registerNaiTools(
     {
       title: "Encode vibe",
       description:
-        "Encode a PNG into a V4+ vibe token (2 Anlas per unique encode; repeats of the same PNG+model+information_extracted are cached). Pass image_id or PNG. Returns vibe_id — pass that as nai_generate_image reference_images[].image. The raw token is not returned.",
+        `Encode a PNG into a V4 or V4.5 vibe token (not V5; 2 Anlas per unique encode; repeats are cached). Defaults to ${V45_FULL_MODEL}. Pass image_id or PNG. Use the returned vibe_id and the same explicit model in nai_generate_image.`,
       inputSchema: z.object({
         image: z.string().describe(IMAGE_REF_HINT),
-        model: z.string().optional(),
+        model: z.string().default(V45_FULL_MODEL),
         information_extracted: z.number().min(0.01).max(1).optional(),
       }),
       outputSchema: vibeOutputSchema,
     },
     async (args) =>
       runTool(auth, async (token) => {
+        const model = args.model.trim();
+        requireVibeModel(model);
         const owner = await artifactOwner(token);
         const decoded = await resolveImageRef(env, owner, args.image, "image");
-        const model = args.model ?? DEFAULT_IMAGE_MODEL;
         const information_extracted = args.information_extracted ?? 1;
         const cached = await getCachedVibe(
           env,
@@ -418,7 +436,7 @@ export function registerNaiTools(
           model,
           information_extracted,
           usage:
-            "Pass vibe_id as nai_generate_image reference_images[].image. The encoded token is stored server-side.",
+            `Pass vibe_id as nai_generate_image reference_images[].image with model=${model}. The encoded token is stored server-side.`,
         });
       }),
   );
@@ -752,7 +770,11 @@ export function registerNaiTools(
     async (args) =>
       runTool(auth, async (token) => {
         if (args.kind === "image") {
-          return mcpJson({ kind: "image" as const, items: IMAGE_MODELS });
+          return mcpJson({
+            kind: "image" as const,
+            default_model: DEFAULT_IMAGE_MODEL,
+            items: IMAGE_MODELS,
+          });
         }
         const models = await fetchModels(env, token);
         return mcpJson({ kind: "text" as const, items: models });
@@ -866,47 +888,53 @@ export function registerNaiTools(
     }),
   );
 
-  server.registerPrompt(
-    "txt2img_v45",
-    {
-      title: "V4.5 text-to-image",
-      description: "Fill a NovelAI V4.5 txt2img request, then call nai_generate_image.",
-      argsSchema: z.object({
-        prompt: z.string(),
-        negative_prompt: z.string().optional(),
-      }),
-    },
-    ({ prompt, negative_prompt }) => ({
-      messages: [
-        {
-          role: "user" as const,
-          content: {
-            type: "text" as const,
-            text: `Call nai_generate_image with model=${DEFAULT_IMAGE_MODEL}, resolution=${DEFAULT_RESOLUTION}, prompt=${JSON.stringify(prompt)}${negative_prompt ? `, negative_prompt=${JSON.stringify(negative_prompt)}` : ""}. Then call nai_render_image_preview with the returned image_id.`,
+  for (const [name, version, model] of [
+    ["txt2img_v45", "V4.5", V45_FULL_MODEL],
+    ["txt2img_v5", "V5 Full", V5_FULL_MODEL],
+  ] as const) {
+    server.registerPrompt(
+      name,
+      {
+        title: `${version} text-to-image`,
+        description: `Fill a NovelAI ${version} txt2img request, then call nai_generate_image.`,
+        argsSchema: z.object({
+          prompt: z.string(),
+          negative_prompt: z.string().optional(),
+        }),
+      },
+      ({ prompt, negative_prompt }) => ({
+        messages: [
+          {
+            role: "user" as const,
+            content: {
+              type: "text" as const,
+              text: `Call nai_generate_image with model=${model}, resolution=${DEFAULT_RESOLUTION}, prompt=${JSON.stringify(prompt)}${negative_prompt ? `, negative_prompt=${JSON.stringify(negative_prompt)}` : ""}. Then call nai_render_image_preview with the returned image_id.`,
+            },
           },
-        },
-      ],
-    }),
-  );
+        ],
+      }),
+    );
+  }
 
   server.registerPrompt(
     "multi_character",
     {
       title: "Multi-character scene",
-      description: "V4.5 multi-character generation with canvas positions.",
+      description: `Multi-character generation with canvas positions. Defaults to ${DEFAULT_IMAGE_MODEL}.`,
       argsSchema: z.object({
         scene: z.string(),
         char1: z.string(),
         char2: z.string(),
+        model: z.enum([V5_FULL_MODEL, V5_CURATED_MODEL, V5_MEDIUM_MODEL, V45_FULL_MODEL]).optional(),
       }),
     },
-    ({ scene, char1, char2 }) => ({
+    ({ scene, char1, char2, model = DEFAULT_IMAGE_MODEL }) => ({
       messages: [
         {
           role: "user" as const,
           content: {
             type: "text" as const,
-            text: `Call nai_generate_image with prompt=${JSON.stringify(scene)}, character_prompts=[{prompt:${JSON.stringify(char1)},x:0.3,y:0.5},{prompt:${JSON.stringify(char2)},x:0.7,y:0.5}], model=${DEFAULT_IMAGE_MODEL}. Then call nai_render_image_preview with the returned image_id.`,
+            text: `Call nai_generate_image with prompt=${JSON.stringify(scene)}, character_prompts=[{prompt:${JSON.stringify(char1)},x:0.3,y:0.5},{prompt:${JSON.stringify(char2)},x:0.7,y:0.5}], model=${model}. Then call nai_render_image_preview with the returned image_id.`,
           },
         },
       ],
@@ -941,13 +969,16 @@ async function resolveGenerateInput(
   owner: string,
   args: GenerateImageInput,
 ): Promise<GenerateImageInput> {
+  if (!args.image && !args.mask && !args.reference_images && !args.director_references) {
+    return args;
+  }
+  const generateModel = effectiveGenerateModel(args);
   const image = args.image
     ? (await resolveImageRef(env, owner, args.image, "image")).base64
     : undefined;
   const mask = args.mask
     ? (await resolveImageRef(env, owner, args.mask, "mask")).base64
     : undefined;
-  const generateModel = effectiveGenerateModel(args);
   const reference_images = args.reference_images
     ? await Promise.all(
         args.reference_images.map(async (ref) => {
@@ -996,9 +1027,4 @@ async function resolveGenerateInput(
       )
     : undefined;
   return { ...args, image, mask, reference_images, director_references };
-}
-
-function effectiveGenerateModel(args: GenerateImageInput): string {
-  const model = (args.model ?? DEFAULT_IMAGE_MODEL).trim();
-  return args.action === "infill" ? inpaintingModel(model) : model;
 }
